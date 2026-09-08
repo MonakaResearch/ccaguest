@@ -34,6 +34,7 @@ mod local {
     use super::*;
     use crate::coserv::{ResultType, get_reference_values, get_trust_anchor};
     use crate::evidence::{AttesterKind, generate_evidence, get_nonce};
+    use crate::scheme::CcaCustomScheme;
     use crate::store::MemCoservStore;
     use crate::utils;
     use cover::{CcaScheme, Scheme, Verifier};
@@ -114,6 +115,10 @@ mod local {
         #[arg(long, default_value_t = false)]
         must_sign: bool,
 
+        /// Path to custom policy file for verification.
+        #[arg(short = 'P', long = "policy", value_parser = utils::validate_input_file_path)]
+        policy_path: Option<PathBuf>,
+
         /// Output file path for writing the attestation results. If not specified,
         /// the attestation results will be saved to default `ear.json` in the current working directory.
         #[arg(short, long, value_parser = utils::validate_output_path, default_value = "ear.json")]
@@ -130,7 +135,8 @@ mod local {
     /// the CoVer library. Evidence can be provided as a CBOR file. If evidence is not
     /// provided, it will try to generate one at runtime. A nonce can be provided as well.
     /// Reference values and trust anchors can be provided either as CoSERV result files
-    /// or can be fetched from a remote CoSERV service.
+    /// or can be fetched from a remote CoSERV service. A custom policy can also be provided
+    /// for verification.
     pub fn verify(args: Args) -> Result<()> {
         debug!("Verify local");
 
@@ -150,6 +156,7 @@ mod local {
             ca_cert,
             local_cache,
             must_sign,
+            policy_path,
             output,
             ..
         } = args;
@@ -170,6 +177,7 @@ mod local {
             ca_cert={ca_cert:?}, \n
             local_cache={local_cache:?}, \n
             must_sign={must_sign}, \n
+            policy_path={policy_path:?}, \n
             output={output:?}"
         );
 
@@ -249,13 +257,19 @@ mod local {
             coserv_store.add_coserv(&result_ta)?;
         }
 
-        // load supported attestation schemes
+        // load cca scheme with custom policy, if provided
+        let scheme: Box<dyn Scheme> = if let Some(path) = policy_path {
+            Box::new(CcaCustomScheme::new(&path)?)
+        } else {
+            Box::new(CcaScheme::new())
+        };
+
         let mut schemes = HashMap::new();
-        let cca_scheme: Box<dyn Scheme> = Box::new(CcaScheme::new());
-        schemes.insert("cca".to_string(), cca_scheme);
+        let scheme_name = scheme.name();
+        schemes.insert(scheme_name.clone(), scheme);
 
         debug!(
-            "supported schemes: {}",
+            "using schemes: {}",
             schemes
                 .keys()
                 .map(|k| k.as_ref())
@@ -273,7 +287,7 @@ mod local {
 
         // appraise evidence and produce the attestation result
         let nonce = evidence.realm.challenge;
-        let result = verifier.verify("cca", raw_evidence.as_slice(), Some(&nonce))?;
+        let result = verifier.verify(&scheme_name, raw_evidence.as_slice(), Some(&nonce))?;
 
         debug!("Pretty print: {}", args.common.pretty);
         let ear_json = if args.common.pretty {
@@ -291,10 +305,25 @@ mod local {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
 
-        #[test]
-        fn test_verify_local() {
+        use super::*;
+        use serde_json::Value;
+        use sha2::{Digest, Sha256};
+
+        fn get_policy_id(policy_path: PathBuf) -> Result<String> {
+            let file_name = match policy_path.file_stem() {
+                None => "custom".to_string(),
+                Some(f) => f.to_string_lossy().to_string(),
+            };
+            let text = fs::read_to_string(policy_path)?;
+            let policy_hash = Sha256::digest(text.as_bytes());
+            Ok(format!("{}-{:x}", file_name, policy_hash))
+        }
+
+        fn get_ear(policy_path: Option<PathBuf>) -> Result<Value> {
+            let temp_file = tempfile::NamedTempFile::new()?;
+            let ear_path = temp_file.path().to_path_buf();
+
             let args = local::Args {
                 evidence: Some("test/cbor/ccatoken.cbor".into()),
                 attester: AttesterKind::Ratsd,
@@ -311,7 +340,8 @@ mod local {
                 ca_cert: None,
                 local_cache: None,
                 must_sign: false,
-                output: "ear.json".into(),
+                policy_path,
+                output: ear_path.clone(),
                 common: CommonFlags {
                     pretty: true,
                     force: true,
@@ -319,6 +349,41 @@ mod local {
             };
             let result = local::verify(args);
             assert!(result.is_ok());
+
+            let contents = fs::read_to_string(&ear_path)?;
+            let ear: Value = serde_json::from_str(&contents)?;
+            Ok(ear)
+        }
+
+        #[test]
+        fn test_verify_local_no_policy() {
+            let ear = get_ear(None).unwrap();
+            assert!(&ear["submods"]["platform"]["ear.status"] == "affirming");
+            assert!(&ear["submods"]["realm"]["ear.status"] == "warning");
+        }
+
+        #[test]
+        fn test_verify_local_empty_policy() {
+            let policy_path = PathBuf::from("test/policy/empty.rego");
+            let ear = get_ear(Some(policy_path.clone())).unwrap();
+            let id = get_policy_id(policy_path).unwrap();
+            assert!(&ear["submods"][&id]["ear.status"] == "none");
+        }
+
+        #[test]
+        fn test_verify_local_allow_all_policy() {
+            let policy_path = PathBuf::from("test/policy/allow-all.rego");
+            let ear = get_ear(Some(policy_path.clone())).unwrap();
+            let id = get_policy_id(policy_path).unwrap();
+            assert!(&ear["submods"][&id]["ear.status"] == "affirming");
+        }
+
+        #[test]
+        fn test_verify_local_deny_all_policy() {
+            let policy_path = PathBuf::from("test/policy/deny-all.rego");
+            let ear = get_ear(Some(policy_path.clone())).unwrap();
+            let id = get_policy_id(policy_path).unwrap();
+            assert!(&ear["submods"][&id]["ear.status"] == "contraindicated");
         }
     }
 }
